@@ -6,6 +6,18 @@ use chrono::{Datelike, NaiveDate};
 ///
 /// Supported tokens (longest match first): `YYYY`, `YY`, `MMMM`, `MMM`, `MM`,
 /// `M`, `dddd`, `ddd`, `DD`, `D`. Literal text is preserved.
+///
+/// Literal text follows moment.js escaping, and tokens are never matched
+/// inside it:
+///
+/// - `[...]` copies everything up to the next `]` verbatim. Runs do not nest,
+///   so `[[x]]` renders as `[x]`: the first `]` closes the run and the
+///   remaining `]` is ordinary text.
+/// - `\` escapes exactly the next character (`YYYY\MM` is the year, a
+///   literal `M`, then the month). A trailing `\` is a literal backslash.
+/// - An unterminated `[` makes the rest of the pattern literal. A half-typed
+///   format such as `YYYY/[Daily` then still resolves to a usable path
+///   instead of failing the whole lookup.
 pub fn format_moment(pattern: &str, date: NaiveDate) -> Result<String, String> {
     if pattern.is_empty() {
         return Err("format is empty".into());
@@ -14,6 +26,35 @@ pub fn format_moment(pattern: &str, date: NaiveDate) -> Result<String, String> {
     let bytes = pattern.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
+        // `[` and `\` are ASCII, so slicing right after them stays on a char
+        // boundary, and the escaped character is advanced by its full width.
+        if let Some(after) = pattern[i..].strip_prefix('[') {
+            match after.find(']') {
+                Some(end) => {
+                    out.push_str(&after[..end]);
+                    i += 1 + end + 1;
+                }
+                None => {
+                    // Unterminated: the remainder is literal (see above).
+                    out.push_str(after);
+                    i = bytes.len();
+                }
+            }
+            continue;
+        }
+        if let Some(after) = pattern[i..].strip_prefix('\\') {
+            match after.chars().next() {
+                Some(escaped) => {
+                    out.push(escaped);
+                    i += 1 + escaped.len_utf8();
+                }
+                None => {
+                    out.push('\\');
+                    i += 1;
+                }
+            }
+            continue;
+        }
         if let Some((token, len)) = match_token(&pattern[i..]) {
             out.push_str(&render_token(token, date)?);
             i += len;
@@ -108,5 +149,87 @@ mod tests {
         let d = NaiveDate::from_ymd_opt(2026, 8, 20).unwrap(); // Thursday
         assert_eq!(format_moment("dddd", d).unwrap(), "Thursday");
         assert_eq!(format_moment("ddd", d).unwrap(), "Thu");
+    }
+
+    fn dec14() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, 14).unwrap() // Monday
+    }
+
+    #[test]
+    fn bracket_literal_folder_is_not_tokenised() {
+        assert_eq!(
+            format_moment("YYYY/[Daily]/MM/YYYY-MM-DD", dec14()).unwrap(),
+            "2026/Daily/12/2026-12-14"
+        );
+    }
+
+    #[test]
+    fn bracket_literal_single_token_letter() {
+        assert_eq!(format_moment("YYYY/[A]/MM", dec14()).unwrap(), "2026/A/12");
+    }
+
+    #[test]
+    fn bracketed_token_names_stay_literal() {
+        assert_eq!(
+            format_moment("[YYYY]-[MM]-[DD]", dec14()).unwrap(),
+            "YYYY-MM-DD"
+        );
+    }
+
+    #[test]
+    fn backslash_escapes_exactly_one_character() {
+        // `\M` is a literal `M`; the second `M` is still the month token, so
+        // this is "2026" + "M" + "12", matching moment.js.
+        assert_eq!(format_moment(r"YYYY\MM", dec14()).unwrap(), "2026M12");
+        // Escaping both makes the whole tail literal.
+        assert_eq!(format_moment(r"YYYY\M\M", dec14()).unwrap(), "2026MM");
+    }
+
+    #[test]
+    fn escaped_backslash_is_a_literal_backslash() {
+        assert_eq!(format_moment(r"YYYY\\MM", dec14()).unwrap(), r"2026\12");
+    }
+
+    #[test]
+    fn trailing_backslash_is_literal() {
+        assert_eq!(format_moment(r"YYYY\", dec14()).unwrap(), r"2026\");
+    }
+
+    #[test]
+    fn bracket_runs_do_not_nest() {
+        assert_eq!(format_moment("[[x]] YYYY", dec14()).unwrap(), "[x] 2026");
+    }
+
+    #[test]
+    fn unterminated_bracket_makes_the_rest_literal() {
+        assert_eq!(format_moment("YYYY/[Daily", dec14()).unwrap(), "2026/Daily");
+    }
+
+    #[test]
+    fn bracket_literal_next_to_weekday_token() {
+        assert_eq!(
+            format_moment("[Woche] dddd", dec14()).unwrap(),
+            "Woche Monday"
+        );
+    }
+
+    #[test]
+    fn bracket_literal_with_zero_padded_date() {
+        let d = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        assert_eq!(
+            format_moment("YYYY/[Daily]/MM/YYYY-MM-DD", d).unwrap(),
+            "2026/Daily/01/2026-01-05"
+        );
+    }
+
+    #[test]
+    fn literals_are_unicode_safe() {
+        assert_eq!(
+            format_moment("[Tägliche Notiz 📓] YYYY", dec14()).unwrap(),
+            "Tägliche Notiz 📓 2026"
+        );
+        assert_eq!(format_moment(r"\ä\📓YYYY", dec14()).unwrap(), "ä📓2026");
+        // An unterminated bracket before multi-byte text keeps it intact.
+        assert_eq!(format_moment("YY/[Ünï", dec14()).unwrap(), "26/Ünï");
     }
 }

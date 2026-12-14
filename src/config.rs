@@ -444,6 +444,40 @@ mod tests {
     }
 
     #[test]
+    fn bracket_literal_folder_in_format_resolves_the_note_path() {
+        // Obsidian's default and the LifeOS template ship `[Daily]`; the `D`
+        // inside the brackets must not be read as the day-of-month token.
+        let root = tmp_vault("bracket-literal");
+        fs::write(
+            root.join(".obsidian/daily-notes.json"),
+            r#"{"folder":"0. Periodic Notes","format":"YYYY/[Daily]/MM/YYYY-MM-DD"}"#,
+        )
+        .unwrap();
+        let vault = Vault {
+            root: root.clone(),
+            archive: None,
+        };
+        let cfg = vault.daily_notes_config().unwrap();
+        assert_eq!(cfg.format, "YYYY/[Daily]/MM/YYYY-MM-DD");
+        let date = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let path = vault.daily_note_path(&cfg, date).unwrap();
+        assert!(
+            path.ends_with("0. Periodic Notes/2026/Daily/12/2026-12-14.md"),
+            "unexpected note path: {}",
+            path.display()
+        );
+        assert_eq!(
+            path,
+            root.join("0. Periodic Notes")
+                .join("2026")
+                .join("Daily")
+                .join("12")
+                .join("2026-12-14.md")
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn reads_folder_format_and_nested_date() {
         let root = tmp_vault("nested");
         fs::write(
